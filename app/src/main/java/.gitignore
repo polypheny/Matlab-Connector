@@ -1,0 +1,14 @@
+# Java build artifacts
+*.class
+*.log
+out/
+build/
+
+# VS Code settings (keep launch.json)
+
+# OS-specific files
+.DS_Store
+Thumbs.db
+
+# Ignore lib folder except .jar files
+lib/*

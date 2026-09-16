@@ -1,41 +1,38 @@
-# Prerequisites
-*.d
+# Java build artifacts
+*.class
+*.log
+out/
+build/
 
-# Compiled Object files
-*.slo
-*.lo
-*.o
-*.obj
+# VS Code settings (keep launch.json)
 
-# Precompiled Headers
-*.gch
-*.pch
+# OS-specific files
+.DS_Store
+Thumbs.db
 
-# Linker files
-*.ilk
+# ignore lib folder except .jar files
+libs/*
 
-# Debugger Files
-*.pdb
+# ignore Gradle project-specific cache directory
+.gradle
 
-# Compiled Dynamic libraries
-*.so
-*.dylib
-*.dll
+# ignore Gradle build output directory
+build
 
-# Fortran module files
-*.mod
-*.smod
 
-# Compiled Static libraries
-*.lai
-*.la
-*.a
-*.lib
+# ignore resources
+resources/project/
 
-# Executables
-*.exe
-*.out
-*.app
+# ignore the presentation and report
+project_presentation
+project_report
 
-# debug information files
-*.dwo
+# ignore the polypheny-all.jar and app.jar files
+app\build\libs
+
+# ignore the matlab add-on folder structure
+matlab-polypheny-connector/jar/polypheny-all.jar
+matlab-polypheny-connector/resources
+matlab-polypheny-connector/libs/polypheny-jdbc-driver-2.3.jar
+matlab-polypheny-connector/Toolbox1/PolyphenyConnector.mltbx
+matlab-polypheny-connector/Toolbox1/release/*.mltbx
