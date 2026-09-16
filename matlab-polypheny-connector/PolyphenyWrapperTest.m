@@ -17,8 +17,8 @@ classdef PolyphenyWrapperTest < matlab.unittest.TestCase
     
     methods (Test)
         function testScalar(testCase)
-            r = testCase.conn.query( "sql" , "" , "SELECT 1 AS x");
-            testCase.verifyEqual(r, 1);
+            T = testCase.conn.query( "sql" , "" , "SELECT 1 AS x");
+            testCase.verifyEqual(T.x, 1);
         end
         
         function testTable(testCase)

@@ -4,19 +4,23 @@ import java.sql.*;
 // Add this
 import java.util.*;
 
+import javax.annotation.processing.SupportedSourceVersion;
+
 import org.polypheny.jdbc.types.*;
+import org.polypheny.jdbc.utils.CallbackQueue;
 import org.polypheny.jdbc.PolyConnection;
 import org.polypheny.jdbc.PolyphenyResultSet;
 import org.polypheny.jdbc.PrismInterfaceClient;
 import org.polypheny.jdbc.dependency.prism.ProtoValue;
-import org.polypheny.jdbc.multimodel.DocumentResult;
-import org.polypheny.jdbc.multimodel.PolyStatement;
-import org.polypheny.jdbc.multimodel.ScalarResult;
+import org.polypheny.jdbc.dependency.prism.StatementResponse;
+import org.polypheny.jdbc.dependency.prism.StatementResult;
+import org.polypheny.jdbc.dependency.prism.ExecuteUnparameterizedStatementRequest;
+import org.polypheny.jdbc.dependency.prism.FetchRequest;
+import org.polypheny.jdbc.dependency.prism.Frame;
 import org.polypheny.jdbc.dependency.prism.ProtoDocument;
-import org.polypheny.jdbc.multimodel.Result;
-
 import java.lang.reflect.Field;       // For accessing private variables
 import java.lang.reflect.Method;      // (Optional) if you need to call private methods
+import org.polypheny.jdbc.RpcService;
 
 /*
  * Internal Driver Logic:
@@ -30,43 +34,57 @@ import java.lang.reflect.Method;      // (Optional) if you need to call private 
 
 public class QueryExecutor {
 
-    private PolyphenyConnection polyconnection;
+    private PolyphenyConnection polyphenyConnection;
+    private PrismInterfaceClient client; // Lazy initialize 
+    private int timeout;                 // Lazy initialize 
+    private RpcService rpcService;
+    private final Set<Integer> startedStatements = new HashSet<>();  // Saves statementIds for streaming in prepareStatementId(...), using HashSet to save time (O(1)) compared to ArrayList (O(n))
+    protected List<String> firstResponseCacheForMongoStream = null; // will be used to cache the first Response during streaming in executeAndGetId
+    protected CallbackQueue<StatementResponse> callbackQueueMongoStream;
+    protected java.sql.Statement currentSqlStatement = null;
+    protected PolyphenyResultSet polyphenyResultSet = null;
 
-    // LOCKPICKING The Field is the address or the coordinate of where the data of the "ProtoValue serialized" existing in the TypedValue class actually lives. This address is fixed forever as long as the JAR doesn't change. We need this variable to store the different ProtoValues from the TypedValue class later.
+    ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+    //////////////////////////  REFLECTION Start  /////////////////////////////////////////////////////////////////////
+    /// ///////////////////////////////////////////////////////////////////////////////////////////////////////////////
+    // LOCKPICKING The Field is the address or the coordinate of where the data of the "ProtoValue serialized" existing in the TypedValue class actually lives. This address is fixed as long as the JAR doesn't change. We need this variable to store the different ProtoValues from the TypedValue class later.
     private static final Field PROTO_FIELD;
+    private static final Field RPC_FIELD;
+    private static final Field MESSAGE_QUEUE;
+
     // LOCKPICKING Similarly we also need to bypass the driver to access PolyphenyResultSet.accessValue() which returns the TypedValue form of a certain column of a result set. 
     private static final Method ACCESS_VALUE_METHOD;
+    private static final Method EXECUTEUNPARAMETERIZEDSTATEMENT_METHOD;
+    private static final Method FETCHRESULT_METHOD;
 
     // LOCKPICKING This runs ONCE to find the coordinate of the PROTO_FIELD and reflect the function.
     static {
         try {
-            // Field Heist 
+            // LOCKPICKING for PROTO_FIELD in TypedValue 
             PROTO_FIELD = TypedValue.class.getDeclaredField( "serialized" );
             PROTO_FIELD.setAccessible( true );
+
+            // LOCKPICKING for RPC_FIELD in PrismInterfaceClient
+            RPC_FIELD = org.polypheny.jdbc.PrismInterfaceClient.class.getDeclaredField( "rpc" );
+            RPC_FIELD.setAccessible( true );
+
+            // LOCKPICKING the MESSAGE_QUEUE field in CallbackQueue
+            MESSAGE_QUEUE = CallbackQueue.class.getDeclaredField( "messageQueue" );
+            MESSAGE_QUEUE.setAccessible( true );
 
             // LOCKINGPICKING The function accessValue(...) from the PolyphenyResultSet class is private, so we must using reflection to get around the Driver to access the TypedValue
             ACCESS_VALUE_METHOD = PolyphenyResultSet.class.getDeclaredMethod( "accessValue", int.class );
             ACCESS_VALUE_METHOD.setAccessible( true );
+
+            // LOCKPICKING The function ExecuteUnparameterizedStatement from the RpcService class. 
+            EXECUTEUNPARAMETERIZEDSTATEMENT_METHOD = RpcService.class.getDeclaredMethod( "executeUnparameterizedStatement", new Class<?>[]{ ExecuteUnparameterizedStatementRequest.class, CallbackQueue.class } );
+            EXECUTEUNPARAMETERIZEDSTATEMENT_METHOD.setAccessible( true );
+
+            // LOCKPICKING The function fetchResult from RpcService
+            FETCHRESULT_METHOD = RpcService.class.getDeclaredMethod( "fetchResult", new Class<?>[]{ FetchRequest.class, int.class } );
+            FETCHRESULT_METHOD.setAccessible( true );
         } catch ( Exception e ) {
             throw new RuntimeException( "Lockpick failed. Check driver version.", e );
-        }
-    }
-
-
-    /**
-     * LOCKPICKING This function is used for getting the TypedValue directly out of the PolyphenyResultSet. Calling the private accessValue(i)
-     * via reflection on the PolyphenyResultSet. That way we avoid the massive overhead for large nested documents. The driver naturally wraps
-     * such a nested document into TypedValue which will then resolve to PolyDocument which again will resolve to many (Key, TypedValue) pairs.
-     * Since neither TypedValue nor PolyDocument offer any functionality to cast this Object to a String we circumvent this because both of
-     * those objects are essentially dead weight and parse the original ProtoValue to avoid the overhead of having to unwrap all those
-     * TypedValue objects into whatever the Driver casts them to.
-     */
-    private TypedValue getTypedValue( PolyphenyResultSet polyphenyResultSet, int columnIndex ) {
-        try {
-            return (TypedValue) ACCESS_VALUE_METHOD.invoke( polyphenyResultSet, columnIndex );
-        } catch ( Exception e ) {
-            // If the lockpick fails, we return null so the loop can handle the error
-            return null;
         }
     }
 
@@ -88,27 +106,380 @@ public class QueryExecutor {
 
 
     /**
+     * LOCKPICKING This function is used to get the RpcService from a PrismInterfaceClient object. This runs for EVERY row to save the object
+     * in the the coordinate RPC_FIELD and thus we aim to bypass the driver which forbids us to see RpcService on a specific instance
+     * 
+     * @param pic
+     * @return
+     */
+    private RpcService getRpcService( PrismInterfaceClient pic ) {
+        try {
+            return (RpcService) RPC_FIELD.get( pic );
+        } catch ( Exception e ) {
+            return null;
+        }
+    }
+
+
+    /**
+     * LOCKPICKING This function is used to get the CallbackQueue from a CallbackQueue object. This runs for EVERY row to save the object
+     * in the the coordinate MESSAGE_QUEUE and thus we aim to bypass the driver which forbids us to see CallbackQueue on a specific instance
+     * 
+     * @param <T>
+     * @param callbackQueue
+     * @return
+     */
+    protected <T> Queue<?> getCallbackQueueMessage( CallbackQueue<StatementResponse> callbackQueue ) {
+        try {
+            return (Queue<?>) MESSAGE_QUEUE.get( callbackQueue );
+        } catch ( Exception e ) {
+            return null;
+        }
+    }
+
+
+    /**
+     * LOCKPICKING This function is used for getting the TypedValue directly out of the PolyphenyResultSet. Calling the private accessValue(i)
+     * via reflection on the PolyphenyResultSet. That way we avoid the massive overhead for large nested documents. The driver naturally wraps
+     * such a nested document into TypedValue which will then resolve to PolyDocument which again will resolve to many (Key, TypedValue)
+     * pairs.
+     * Since neither TypedValue nor PolyDocument offer any functionality to cast this Object to a String we circumvent this because both of
+     * those objects are essentially dead weight and parse the original ProtoValue to avoid the overhead of having to unwrap all those
+     * TypedValue objects into whatever the Driver casts them to.
+     */
+    private TypedValue getTypedValue( PolyphenyResultSet polyphenyResultSet, int columnIndex ) {
+        try {
+            return (TypedValue) ACCESS_VALUE_METHOD.invoke( polyphenyResultSet, columnIndex );
+        } catch ( Exception e ) {
+            // If the lockpick fails, we return null so the loop can handle the error
+            return null;
+        }
+    }
+
+
+    /**
+     * This mirrors the function ofexecuteUnparameterizedStatement in the class RpcService. Since its specifier makes it currently
+     * unavailable we Lockpick it using reflection.
+     * 
+     * @param callback
+     */
+    private void executeUnparameterizedStatement( RpcService rpc, ExecuteUnparameterizedStatementRequest msg, CallbackQueue<StatementResponse> callback ) {
+        try {
+            EXECUTEUNPARAMETERIZEDSTATEMENT_METHOD.invoke( rpc, msg, callback );
+        } catch ( Exception e ) {
+            throw new RuntimeException( "Error in executeUnparameterizedStatement of the QueryExecutor in the Java backend" );
+        }
+    }
+
+
+    /**
+     * @Description This mirrors the function of fetchResult in the class RpcService. Since its specifier makes it currently unavailable we
+     * Lockpick it using reflection.
+     * 
+     * @param rpc This is the RpcService object that is used to call the fetchResult function. It is obtained by Lockpicking the
+     * PrismInterfaceClient object.
+     * @param fetchreq This is the FetchRequest object that contains the statementId and fetchSize. It is used to tell the server which
+     * statement to fetch and how many rows to fetch.
+     * @param timeout This is the timeout in milliseconds. It is used to tell the server how long to wait for a response before timing out.
+     * @return The Frame object that contains the next batch of rows. It is used to get the data from the server.
+     */
+    private Frame fetchResult( RpcService rpc, FetchRequest fetchreq, int timeout ) {
+        try {
+            return (Frame) FETCHRESULT_METHOD.invoke( rpc, fetchreq, timeout );
+        } catch ( Exception e ) {
+            throw new RuntimeException( "Error in executeUnparameterizedStatement of the QueryExecutor in the Java backend" );
+        }
+    }
+
+
+    ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+    //////////////////////////  REFLECTION End  ///////////////////////////////////////////////////////////////////////
+    /// ///////////////////////////////////////////////////////////////////////////////////////////////////////////////
+    /**
      * @Description
      * - Constructor
      * 
-     * @param polyconnection: PolyphenyConnection object that holds the connection
+     * @param polyphenyConnection: PolyphenyConnection object that holds the connection
      * details to the Database. It's used to execute queries
      **/
-    public QueryExecutor( PolyphenyConnection polyconnection ) {
-        this.polyconnection = polyconnection;
+    public QueryExecutor( PolyphenyConnection polyphenyConnection ) {
+        this.polyphenyConnection = polyphenyConnection;
+    }
+
+
+    /**
+     * @Description Ensures the connection is open and extracts the hidden RpcService.
+     * @throws Exception
+     */
+    private void ensureConnected() throws Exception {
+        if ( this.client == null || this.rpcService == null ) {
+            // lazy open
+            polyphenyConnection.openIfNeeded();
+            PolyConnection polyConnection = polyphenyConnection.getConnection().unwrap( PolyConnection.class );
+
+            this.client = polyConnection.getPrismInterfaceClient();
+            this.timeout = polyConnection.getNetworkTimeout();
+
+            this.rpcService = getRpcService( client ); //using the Lockpicking function
+        }
+    }
+
+
+    /**
+     * @Description Executes a SQL query and if the query returns a result set it will be stored in the class variable polyphenyResultSet for
+     * later retrieval to ensure the first batch is returned upon streaming begin. Batches are returned by calling pullNextSqlBatch() which
+     * will return the next batch of rows from the result set.
+     * @param query The SQL query to execute
+     * @param fetchSize The fetchSize determines how many rows to pull from the result set in one batch
+     * @return True if the query returned a result set, false if it was an update count or no result set
+     * @throws Exception
+     */
+    public boolean executeAndGetSqlResultSet( String query, int fetchSize ) throws Exception {
+        ensureConnected();
+        Connection connection = polyphenyConnection.getConnection();
+
+        // Clean up any previously forgotten stream on this object just in case
+        if ( polyphenyResultSet != null && !polyphenyResultSet.isClosed() ) {
+            polyphenyResultSet.close();
+            currentSqlStatement.close();
+        }
+
+        currentSqlStatement = connection.createStatement();
+
+        // This is where we tell the driver how many rows to pull over the network at a time!
+        /* @NOTE: In Junit tests the fetchSize proved to be irrelevant (compare QueryExecutorTestSQLStreaming function testMemorySafety() ) */
+        currentSqlStatement.setFetchSize( fetchSize );
+
+        boolean isResultSet = currentSqlStatement.execute( query );
+
+        if ( isResultSet ) {
+            this.polyphenyResultSet = (PolyphenyResultSet) currentSqlStatement.getResultSet();
+            return true; // 
+        } else {
+            // Handle INSERT/UPDATE/DELETE. No stream to pull.
+            currentSqlStatement.close();
+            currentSqlStatement = null;
+            return false;
+        }
+    }
+
+
+    /**
+     * @Description Pulls the next batch of rows from the SQL result set, checking if the first batch was already cached from the initial
+     * execution. If the stream is finished or was never opened, it returns null.
+     * @param <T> The Return type is needed for the generics of the function
+     * @param fetchSize The fetchSize determines how many rows to pull from the result set in one batch
+     * @return An Object array containing column names, column types, and the data columns. Returns null if the stream is finished or was
+     * never opened.
+     * @throws Exception
+     */
+    @SuppressWarnings("unchecked")
+    public <T> Object pullNextSqlBatch( int fetchSize ) throws Exception {
+
+        if ( polyphenyResultSet == null || polyphenyResultSet.isClosed() ) {
+            return null; // Stream is finished or was never opened
+        }
+
+        ResultSetMetaData meta = polyphenyResultSet.getMetaData();
+        int colCount = meta.getColumnCount();
+
+        // 1. Prepare arrays
+        String[] colNames = new String[colCount];
+        String[] colTypeNames = new String[colCount];
+        String[] instantiatedColumnTypes = new String[colCount];
+        List<ArrayList<T>> columnList = new ArrayList<>( colCount );
+
+        for ( int i = 1; i <= colCount; i++ ) {
+            colNames[i - 1] = meta.getColumnName( i );
+            colTypeNames[i - 1] = meta.getColumnTypeName( i );
+            columnList.add( (ArrayList<T>) createJavaTypeArrayList( colTypeNames[i - 1], instantiatedColumnTypes, i - 1 ) );
+        }
+
+        StringBuilder sb = new StringBuilder( 1024 * 64 );
+        int rowsFetched = 0;
+
+        // 2. BOUNDED LOOP: Stop at fetchSize!
+        // As long as rowsFetched < fetchSize, calling next() will either read from RAM 
+        // or silently fetch the next batch over the network.
+        while ( rowsFetched < fetchSize && polyphenyResultSet.next() ) {
+
+            for ( int i = 1; i <= colCount; i++ ) {
+                sb.setLength( 0 );
+
+                org.polypheny.jdbc.types.TypedValue tv = getTypedValue( polyphenyResultSet, i );
+                Object convertedValue = DriverToJava( tv, sb, instantiatedColumnTypes, i - 1 );
+
+                columnList.get( i - 1 ).add( (T) convertedValue );
+            }
+            rowsFetched++;
+        }
+
+        // 3. Clean up automatically when the stream is completely empty
+        if ( rowsFetched == 0 ) {
+            polyphenyResultSet.close();
+            currentSqlStatement.close();
+            polyphenyResultSet = null;
+            currentSqlStatement = null;
+            return null; // Tell MATLAB the stream is done
+        }
+
+        // 4. Map to primitives and return what MATLAB expects
+        Object[] resultColumns = new Object[colCount];
+        for ( int i = 0; i < colCount; i++ ) {
+            resultColumns[i] = mapArrayListToPrimitive( columnList.get( i ), instantiatedColumnTypes, i );
+        }
+
+        return new Object[]{ colNames, instantiatedColumnTypes, resultColumns };
+    }
+
+
+    /**
+     * @Description Closes the SQL stream and cleans up resources. This method is called when the stream is finished or when the user wants to
+     * manually close the stream. It ensures that the PolyphenyResultSet and the current SQL statement are closed properly, preventing
+     * resource leaks.
+     */
+    public void closeSqlStream() {
+        try {
+            if ( polyphenyResultSet != null && !polyphenyResultSet.isClosed() ) {
+                polyphenyResultSet.close();
+            }
+            if ( currentSqlStatement != null && !currentSqlStatement.isClosed() ) {
+                currentSqlStatement.close();
+            }
+        } catch ( Exception e ) {
+            // Fail silently on cleanup
+        } finally {
+            polyphenyResultSet = null;
+            currentSqlStatement = null;
+        }
+    }
+
+
+    /**
+     * @Description This function gets the statementId and catches the first Batches result to store it in the class variable
+     * firstResponseCacheForMongoStream and later return it as first out when calling pullNextBatch
+     * 
+     * @param language the query language
+     * @param namespace the namespace to be used
+     * @param query the query String
+     * @param batchSize the batchSize determines how any rows the server returns in one Batch (i.e. in one Frame)
+     * @return the statemendId
+     * @throws Exception
+     */
+    @SuppressWarnings("unchecked")
+    public int executeAndGetId( String language, String namespace, String query, int batchSize ) throws Exception {
+        ensureConnected();
+        // Clear any old cache just in case^
+        this.firstResponseCacheForMongoStream = null;
+        // 1. Build the constrained request.
+        // We set the fetchSize so the server only puts 'batchSize' items on the wire.
+        // The driver's CallbackQueue is starved because the server pauses after the set number of items.
+        ExecuteUnparameterizedStatementRequest request = ExecuteUnparameterizedStatementRequest.newBuilder()
+                .setLanguageName( "mongo" )
+                .setNamespaceName( namespace )
+                .setStatement( query )
+                .setFetchSize( batchSize )
+                .build();
+
+        // 2. Create the queue. 
+        // Because the server pauses, this queue will only ever receive 'batchSize' frames.
+        this.callbackQueueMongoStream = new CallbackQueue<>( org.polypheny.jdbc.dependency.prism.Response::getStatementResponse );
+
+        // 3. Execute using the Heist function
+        executeUnparameterizedStatement( this.rpcService, request, callbackQueueMongoStream );
+
+        // 4. Grab the ID. 
+        StatementResponse response = callbackQueueMongoStream.takeNext();
+        int statementId = response.getStatementId();
+
+        // --- CATCH THE FIRST BATCH ---
+        // If the server packs the first 'batchSize' documents into the response then we check for it and save it to pass consume it first 
+        // thing later in pullNextBatch
+        this.firstResponseCacheForMongoStream = (List<String>) extractFirstMongoBatchFromResponse( response, callbackQueueMongoStream );
+
+        return statementId;
+    }
+
+
+    /**
+     * @Description Doing response = queue.takeNext() is necessary to retrieve the statementId in executeAndGetId through
+     * response.getStatementId() cause the server to return both the statementId as well as the first Batch. This function extracts the first
+     * Batch from the response.
+     * 
+     * @param response the response that contains the first Batch
+     * @return A string thats the result of the Frame being converted by protoDocumentListToJava
+     */
+    public Object extractFirstMongoBatchFromResponse( StatementResponse response, CallbackQueue<StatementResponse> queue ) throws Exception {
+        while ( !response.hasResult() ) {
+            response = (StatementResponse) queue.takeNext();
+        }
+
+        List<String> firstBatch = null;
+        // 3. Save it to the cache so pullNextBatch can serve it
+        if ( response.hasResult() && response.getResult().hasFrame() ) {
+            Frame frame = response.getResult().getFrame();
+            if ( frame.getResultCase() == Frame.ResultCase.DOCUMENT_FRAME ) {
+                firstBatch = protoDocumentListToJava( frame.getDocumentFrame().getDocumentsList() );
+            }
+        }
+        return firstBatch;
+    }
+
+
+    /**
+     * @Description Pulls the next batch of documents from the server for a given statementId. If the first batch was cached during
+     * execution, it will be returned first. Otherwise, it fetches the next batch from the server using the provided statementId and
+     * batchSize.
+     * @param statementId represents the handle/ID of the query on the server's side (server uses it to identify it)
+     * @param batchSize determines how many rows to pull from the result set in one batch
+     * @return An Object containing the next batch of documents. Returns null if there are no more documents to fetch.
+     * @throws Exception
+     */
+    public Object pullNextMongoBatch( int statementId, int batchSize ) throws Exception {
+        ensureConnected();
+        // --- SERVE FROM CACHE IF AVAILABLE ---
+        if ( this.firstResponseCacheForMongoStream != null ) {
+            Object cachedData = this.firstResponseCacheForMongoStream;
+            this.firstResponseCacheForMongoStream = null; // Empty the cache so we don't serve it twice
+            return cachedData;
+        }
+
+        // --- OTHERWISE, FETCH FROM SERVER ---
+        FetchRequest fetchRequest = FetchRequest.newBuilder().setStatementId( statementId ).setFetchSize( batchSize ).build();
+
+        // Call the reflection function 
+        Frame frame = fetchResult( this.rpcService, fetchRequest, this.timeout );
+
+        if ( frame != null && frame.getResultCase() == Frame.ResultCase.DOCUMENT_FRAME ) {
+            return protoDocumentListToJava( frame.getDocumentFrame().getDocumentsList() );
+        }
+        return null;
+    }
+
+
+    /**
+     * @Description This method closes the channel we use for streaming from the server
+     * 
+     * @param statementId represents the handle/ID of the query on the servers side (server uses it to identify it)
+     * @throws Exception
+     */
+    public void closeStatement( int statementId ) throws Exception {
+        ensureConnected();
+        startedStatements.remove( statementId ); // Prevent memory leaks in our Set
+        this.client.closeStatement( statementId, timeout );
     }
 
 
     // TODO: switch from createStatement to preparedStatement
     // TODO: instead of going through the PolyResultSet it might be sensible to go through the 
     // Frame -> RelationalFrame (=List<Row>) ->  Row (=List<ProtoValue>) -> ProtoValue? here is where the Frame comes from:
-    // The Frame is the raw response from the gRPC interface. In your decompiled code for DocumentResult, you can see exactly where it comes 
+    // The Frame is the raw response from the gRPC interface. In the decompiled code for DocumentResult, you can see exactly where it comes 
     // from: 
     //          The fetchMore() method calls this.getPrismInterfaceClient().fetchResult(id, timeout, fetchSize)
     //          That fetchResult (or execute) call returns the Frame object directly.
     /**
      * @Description
-     * Executes queries
+     * Executes SQL syntax queries
      * @param <T> The Return type is needed for the generics of the function
      * @param query The query String. Must be SQL for this function even if we query Mongo or Cypher with it
      * @return The result of the query. Can be an updateCount or a ResultSet (if we did a SELECT query for example).
@@ -116,8 +487,8 @@ public class QueryExecutor {
      */
     public <T> Object executeSql( String query ) {
         try {
-            polyconnection.openIfNeeded();
-            Connection connection = polyconnection.getConnection();
+            polyphenyConnection.openIfNeeded();
+            Connection connection = polyphenyConnection.getConnection();
             if ( connection == null || connection.isClosed() ) {
                 throw new RuntimeException( "Database connection is closed or null." );
             }
@@ -160,53 +531,90 @@ public class QueryExecutor {
     }
 
 
-    //TODO: parametrize those statements
-    public Object executeMongo( String language, String namespace, String query ) {
+    /**
+     * @Description
+     * Executes Mongo syntax queries
+     * @param namespace the namespace to be used
+     * @param query the query String. Must be Mongo for this function even if we query SQL or Cypher with it
+     * @return The result of the query. Can be an updateCount or a ResultSet (if we did a SELECT query for example).
+     */
+    public Object executeMongo( String namespace, String query ) {
         try {
-            polyconnection.openIfNeeded();
+            polyphenyConnection.openIfNeeded();
 
-            // 1. Get the raw client directly from the unwrapped PolyConnection
-            PolyConnection polyConnection = polyconnection.getConnection().unwrap( PolyConnection.class );
-            PrismInterfaceClient client = polyConnection.getPrismInterfaceClient();
-
-            // 2. Prepare the callback queue just like PolyStatement does internally
-            // Note: CallbackQueue and Response are part of the org.polypheny.jdbc packages
-            org.polypheny.jdbc.utils.CallbackQueue<org.polypheny.jdbc.dependency.prism.StatementResponse> callback = new org.polypheny.jdbc.utils.CallbackQueue<>( org.polypheny.jdbc.dependency.prism.Response::getStatementResponse );
+            PolyConnection polyConnection = polyphenyConnection.getConnection().unwrap( PolyConnection.class );
+            this.client = polyConnection.getPrismInterfaceClient();
+            this.rpcService = getRpcService( this.client );
+            CallbackQueue<StatementResponse> callback = new CallbackQueue<>(
+                    org.polypheny.jdbc.dependency.prism.Response::getStatementResponse
+            );
 
             int timeout = polyConnection.getNetworkTimeout();
+            int statementId = -1;
 
-            // 3. Execute the statement - this sends the gRPC request
-            client.executeUnparameterizedStatement( namespace, language, query, callback, timeout );
+            // Send the request — no fetchSize cap so server uses its default chunking
+            this.client.executeUnparameterizedStatement( namespace, "mongo", query, callback, timeout );
 
-            // 4. Retrieve the response directly from the queue
-            org.polypheny.jdbc.dependency.prism.StatementResponse response;
+            // 1. Drain queue until we have the first result frame
+            StatementResponse response;
             do {
-                response = (org.polypheny.jdbc.dependency.prism.StatementResponse) callback.takeNext();
-                // We ignore the statementId management here for simplicity as we aren't using prepared statements
+                response = callback.takeNext();
+                if ( statementId == -1 ) {
+                    statementId = response.getStatementId();
+                }
             } while ( !response.hasResult() );
 
-            // 5. Await completion to ensure the network stream is finished
-            callback.awaitCompletion();
+            StatementResult result = response.getResult();
 
-            org.polypheny.jdbc.dependency.prism.StatementResult result = response.getResult();
-
-            // 6. Check for the raw Protobuf data: the Frame
-            if ( result.hasFrame() ) {
-                org.polypheny.jdbc.dependency.prism.Frame rawFrame = result.getFrame();
-
-                if ( rawFrame.getResultCase() == org.polypheny.jdbc.dependency.prism.Frame.ResultCase.DOCUMENT_FRAME ) {
-                    // Advantage: No DocumentResult or PolyDocument objects were ever created.
-                    List<ProtoDocument> rawDocs = rawFrame.getDocumentFrame().getDocumentsList();
-                    return protoDocumentListToJava( rawDocs );
-                }
-
-                // Handle Relational Frame if necessary (optional fallback)
-                throw new UnsupportedOperationException( "Relational results in Mongo execution not supported by this bypass." );
-            } else {
-                //TODO: switch to a long here or convert it into String maybe.
-                // CASE: Scalar Result (e.g., an update count)
+            // 2. Scalar result (INSERT / UPDATE / DELETE)
+            if ( !result.hasFrame() ) {
+                callback.awaitCompletion();
                 return (double) result.getScalar();
             }
+
+            Frame firstFrame = result.getFrame();
+
+            // 3. Relational frame — not supported here
+            if ( firstFrame.getResultCase() != Frame.ResultCase.DOCUMENT_FRAME ) {
+                throw new UnsupportedOperationException(
+                        "Relational results in Mongo execution not supported by this bypass."
+                );
+            }
+
+            // 4. Accumulate ALL document frames until isLast == true
+            List<String> allDocs = new ArrayList<>();
+            StringBuilder sb = new StringBuilder( 1024 * 64 );
+
+            Frame currentFrame = firstFrame;
+            while ( true ) {
+                // Process this frame's documents
+                for ( ProtoDocument doc : currentFrame.getDocumentFrame().getDocumentsList() ) {
+                    sb.setLength( 0 );
+                    protoDocumentToJson( doc, sb );
+                    allDocs.add( sb.toString() );
+                }
+
+                // Server signals no more data
+                if ( currentFrame.getIsLast() ) {
+                    break;
+                }
+
+                // Fetch the next frame
+                FetchRequest fetchRequest = FetchRequest.newBuilder()
+                        .setStatementId( statementId )
+                        .setFetchSize( 2000 ) // tune this — larger = fewer round trips
+                        .build();
+                currentFrame = fetchResult( this.rpcService, fetchRequest, timeout );
+
+                if ( currentFrame == null ) {
+                    break; // defensive: treat null as end of stream
+                }
+            }
+
+            // Clean up the statement on the server
+            this.client.closeStatement( statementId, timeout );
+
+            return allDocs;
 
         } catch ( SQLException e ) {
             throw translateException( e );
@@ -214,52 +622,171 @@ public class QueryExecutor {
             throw new RuntimeException( "Direct Mongo execution failed: " + e.getMessage(), e );
         }
     }
-    /*
-    // check that this function works.
-    public Object executeMongo( String language, String namespace, String query ) {
+
+
+    /**
+     * @Description
+     * Executes Cypher syntax queries
+     * @param namespace the namespace to be used
+     * @param query the query String. Must be Cypher for this function even if we query SQL or Mongo with it
+     * @return The result of the query. Can be an updateCount or a ResultSet (if we did a SELECT query for example).
+     * @throws Exception
+     */
+    public Object executeCypher( String namespace, String query ) {
         try {
-            polyconnection.openIfNeeded();
-            Connection connection = polyconnection.getConnection();
-            PolyConnection polyConnection = connection.unwrap( PolyConnection.class );
-            PolyStatement polyStatement = polyConnection.createPolyStatement();
-    
-            // 1. Execute and get the Result base object
-            Result result = polyStatement.execute( namespace, language, query );
-    
-            switch ( result.getResultType() ) {
-                case DOCUMENT:
-                    // --- THE HEIST STARTS HERE ---
-                    // 2. Lockpick the private 'frame' field from the Result base class to iterate the frames directly instead of walking the slow driver stuff.
-                    Field frameField = org.polypheny.jdbc.multimodel.Result.class.getDeclaredField( "frame" );
-                    frameField.setAccessible( true );
-                    org.polypheny.jdbc.dependency.prism.Frame rawFrame = (org.polypheny.jdbc.dependency.prism.Frame) frameField.get( result );
-    
-                    // 3. Verify it's actually a document frame
-                    if ( rawFrame.getResultCase() == org.polypheny.jdbc.dependency.prism.Frame.ResultCase.DOCUMENT_FRAME ) {
-                        // 4. Get the raw List<ProtoDocument> - NO PolyDocuments or HashMaps created yet!
-                        List<ProtoDocument> rawDocs = rawFrame.getDocumentFrame().getDocumentsList();
-    
-                        // 5. Walk the raw Protobufs directly to JSON for MATLAB
-                        return RawDocumentsToMatlab( rawDocs );
-                    }
-    
-                case SCALAR:
-                    ScalarResult scalarResult = result.unwrap( ScalarResult.class );
-                    return (double) scalarResult.getScalar();
-    
-                default:
-                    throw new UnsupportedOperationException( "Unhandled result type: " + result.getResultType() );
+            polyphenyConnection.openIfNeeded();
+
+            PolyConnection polyConnection = polyphenyConnection.getConnection().unwrap( PolyConnection.class );
+            this.client = polyConnection.getPrismInterfaceClient();
+            this.rpcService = getRpcService( this.client );
+            CallbackQueue<StatementResponse> callback = new CallbackQueue<>(
+                    org.polypheny.jdbc.dependency.prism.Response::getStatementResponse
+            );
+
+            int timeout = polyConnection.getNetworkTimeout();
+            int statementId = -1;
+
+            // Send the request — no fetchSize cap so server uses its default chunking
+            this.client.executeUnparameterizedStatement( namespace, "cypher", query, callback, timeout );
+
+            // 1. Drain queue until we have the first result frame
+            StatementResponse response;
+            do {
+                response = callback.takeNext();
+                if ( statementId == -1 ) {
+                    statementId = response.getStatementId();
+                }
+            } while ( !response.hasResult() );
+
+            StatementResult result = response.getResult();
+
+            // 2. Scalar result (INSERT / UPDATE / DELETE)
+            if ( !result.hasFrame() ) {
+                callback.awaitCompletion();
+                return (double) result.getScalar();
             }
+
+            Frame firstFrame = result.getFrame();
+
+            // 3. Relational frame — not supported here
+            if ( firstFrame.getResultCase() != Frame.ResultCase.GRAPH_FRAME ) {
+                throw new UnsupportedOperationException(
+                        "Relational results in Mongo execution not supported by this bypass."
+                );
+            }
+
+            // 4. Accumulate ALL document frames until isLast == true
+            List<String> allDocs = new ArrayList<>();
+            StringBuilder sb = new StringBuilder( 1024 * 64 );
+
+            Frame currentFrame = firstFrame;
+            while ( true ) {
+                // Process this frame's documents
+                for ( ProtoDocument doc : currentFrame.getDocumentFrame().getDocumentsList() ) {
+                    sb.setLength( 0 );
+                    protoDocumentToJson( doc, sb );
+                    allDocs.add( sb.toString() );
+                }
+
+                // Server signals no more data
+                if ( currentFrame.getIsLast() ) {
+                    break;
+                }
+
+                // Fetch the next frame
+                FetchRequest fetchRequest = FetchRequest.newBuilder()
+                        .setStatementId( statementId )
+                        .setFetchSize( 2000 ) // tune this — larger = fewer round trips
+                        .build();
+
+                currentFrame = fetchResult( this.rpcService, fetchRequest, timeout );
+
+                if ( currentFrame == null ) {
+                    break; // defensive: treat null as end of stream
+                }
+            }
+
+            // Clean up the statement on the server
+            this.client.closeStatement( statementId, timeout );
+
+            return allDocs;
+
         } catch ( SQLException e ) {
             throw translateException( e );
         } catch ( Exception e ) {
-            throw new RuntimeException( "Mongo execution failed: " + e.getMessage(), e );
+            throw new RuntimeException( "Direct Mongo execution failed: " + e.getMessage(), e );
         }
     }
+
+    /*
+    
+    
+    //TODO: parametrize those statements
+    public Object executeMongo( String language, String namespace, String query ) {
+        try {
+            polyphenyConnection.openIfNeeded();
+    
+            // 1. Get the raw client directly from the unwrapped PolyConnection
+            PolyConnection polyConnection = polyphenyConnection.getConnection().unwrap( PolyConnection.class );
+            this.client = polyConnection.getPrismInterfaceClient();
+    
+            // 2. Prepare the callback queue just like PolyStatement does internally
+            // Note: CallbackQueue and Response are part of the org.polypheny.jdbc packages
+            org.polypheny.jdbc.utils.CallbackQueue<org.polypheny.jdbc.dependency.prism.StatementResponse> callback = new org.polypheny.jdbc.utils.CallbackQueue<>( org.polypheny.jdbc.dependency.prism.Response::getStatementResponse );
+    
+            int timeout = polyConnection.getNetworkTimeout();
+    
+            // 3. Execute the statement - this sends the gRPC request
+            this.client.executeUnparameterizedStatement( namespace, language, query, callback, timeout );
+    
+            // 4. Retrieve the response directly from the queue
+            org.polypheny.jdbc.dependency.prism.StatementResponse response;
+            do {
+                response = (org.polypheny.jdbc.dependency.prism.StatementResponse) callback.takeNext();
+                // We ignore the statementId management here for simplicity as we aren't using prepared statements
+            } while ( !response.hasResult() );
+    
+            // 5. Await completion to ensure the network stream is finished
+            callback.awaitCompletion();
+    
+            org.polypheny.jdbc.dependency.prism.StatementResult result = response.getResult();
+    
+            // 6. Check for the raw Protobuf data: the Frame
+            if ( result.hasFrame() ) {
+                org.polypheny.jdbc.dependency.prism.Frame rawFrame = result.getFrame();
+    
+                if ( rawFrame.getResultCase() == org.polypheny.jdbc.dependency.prism.Frame.ResultCase.DOCUMENT_FRAME ) {
+                    // Advantage: No DocumentResult or PolyDocument objects were ever created.
+                    List<ProtoDocument> rawDocs = rawFrame.getDocumentFrame().getDocumentsList();
+                    return protoDocumentListToJava( rawDocs );
+                }
+    
+                // Handle Relational Frame if necessary (optional fallback)
+                throw new UnsupportedOperationException( "Relational results in Mongo execution not supported by this bypass." );
+            } else {
+                //TODO: switch to a long here or convert it into String maybe.
+                // CASE: Scalar Result (e.g., an update count)
+                return (double) result.getScalar();
+            }
+    
+        } catch ( SQLException e ) {
+            throw translateException( e );
+        } catch ( Exception e ) {
+            throw new RuntimeException( "Direct Mongo execution failed: " + e.getMessage(), e );
+        }
+    }
+    
     */
 
 
-    //TODO check that this function works
+    /**
+     * @Description Translates a ProtoDocumentList to a Java List of Strings that can easily be cast to Matlab so the user can apply
+     * jsondecode to it.
+     * 
+     * @param rawDocs The List of ProtoDocuments
+     * @return Returns a List of Strings that can easily be cast to Matlab so the user can apply jsondecode to it.
+     * @throws Exception
+     */
     private List<String> protoDocumentListToJava( List<ProtoDocument> rawDocs ) throws Exception {
         List<String> jsonDocuments = new ArrayList<>( rawDocs.size() );
         StringBuilder sb = new StringBuilder( 1024 * 64 ); // Reuse buffer
@@ -275,8 +802,8 @@ public class QueryExecutor {
 
 
     /**
-     * Helper function that handles the ResultSet casting to Java types that align well with what we need to cast types to Matlab in a
-     * performant way. Had we left this function in the .execute(query) as is, the indentation would have made it hard to read.
+     * @Description Helper function that handles the ResultSet casting to Java types that align well with what we need to cast types to
+     * Matlab in a performant way. Had we left this function in the .execute(query) as is, the indentation would have made it hard to read.
      * 
      * @param <T>
      * @param resultSet The resultSet returned by the driver.
@@ -332,7 +859,7 @@ public class QueryExecutor {
                     TypedValue tv = getTypedValue( polyphenyResultSet, i );
 
                     //2. Convert it using our DriverToJava logic.
-                    Object convertedValue = DriverToJava( tv, sb, instantiatedColumnTypes, i );
+                    Object convertedValue = DriverToJava( tv, sb, instantiatedColumnTypes, i - 1 );
 
                     // 3. Shove it into the bucket (List<ArrayList<T>> handles the Object)
                     columnList.get( i - 1 ).add( (T) convertedValue );
@@ -359,12 +886,11 @@ public class QueryExecutor {
 
 
     /**
+     * @Description This function maps all the entries to the correct output type.
      * 
-     * This function maps all the entries to the correct output type.
-     * 
-     * @param sb We pass the function a StringBuilder as the case LIST and DOCUMENT can be massively nested. Would we have a DOCUMENT with 10 000 entries that
-     * have a nesting level of 3 and each contain 10 000 items themselves we would instantiate >10 000^3 objects otherwise. This way we only
-     * instantiate 1 and if we don't need it we only wasted 1MB.
+     * @param sb We pass the function a StringBuilder as the case LIST and DOCUMENT can be massively nested. Would we have a DOCUMENT with
+     * 10 000 entries that have a nesting level of 3 and each contain 10 000 items themselves we would instantiate >10 000^3 objects
+     * otherwise. This way we only instantiate 1 and if we don't need it we only wasted 1MB.
      * @param tv The TypedValue object we received from one column entry in the current row
      * @param instantiatedColumnTypes Saves what type T createJavaTypeArrayList used for the i-th column represented by ArrayList<T>
      * @param colIndex the colIndex we are looking at currently.
@@ -535,23 +1061,8 @@ public class QueryExecutor {
      */
     private void protoValueToJson( ProtoValue v, StringBuilder sb ) throws Exception {
         // TODO: switch to the same cases as in ProtoValueToJson
-        /*    BOOLEAN(1),
-              INTEGER(2),
-              LONG(3),
-              BIG_DECIMAL(12),
-              FLOAT(7),
-              DOUBLE(6),
-              DATE(5),
-              TIME(9),
-              TIMESTAMP(10),
-              INTERVAL(13),
-              STRING(8),
-              BINARY(4),
-              NULL(11),
-              LIST(16),
-              DOCUMENT(18),
-              FILE(19),
-              VALUE_NOT_SET(0); */
+        /*    BOOLEAN(1),INTEGER(2),LONG(3),BIG_DECIMAL(12),FLOAT(7),DOUBLE(6),DATE(5),TIME(9),TIMESTAMP(10),INTERVAL(13),STRING(8),BINARY(4),
+              NULL(11),LIST(16),DOCUMENT(18),FILE(19),VALUE_NOT_SET(0); */
         String typeName = v.getValueCase().name();
         // case 1
         if ( typeName.equals( "BOOLEAN" ) ) {
@@ -916,6 +1427,16 @@ public class QueryExecutor {
     }
 
 
+    /**
+     * @Description
+     * This function maps the ArrayList<T> to the correct array of primitives that Matlab can handle. This mapping is useful because arrays of
+     * primitives are way more performant to map from Java to Matlab than ArrayList<T> or Object[].
+     * @param list List to be mapped to the correct primitive type
+     * @param instantiatedColumnTypes Contains the column types that were instantiated in createJavaTypeArrayList. This is used to determine the
+     * correct type to map to.
+     * @param colIndex The index of the column that is being mapped. This is used to access the correct type in instantiatedColumnTypes.
+     * @return An array of the correct primitive type that Matlab can handle.
+     */
     private Object mapArrayListToPrimitive( ArrayList<?> list, String[] instantiatedColumnTypes, int colIndex ) {
 
         // this check is technically redundant because all the null cases are caught in DriverToJava and other function before mapArrayListToPrimitive is ever called.
@@ -965,7 +1486,7 @@ public class QueryExecutor {
 
     /**
      * @Description
-     * This function takes makes sure that the escapes of queries are handled correctly in Strings when appending.
+     * This function makes sure that the escapes of queries are handled correctly in Strings when appending.
      * e.g. " C\mypath " must be converted into " C\\mypath " because "\" is an operator sign like in Latex
      * @param string
      * @return string: The string with the proper escape sequences
@@ -987,10 +1508,10 @@ public class QueryExecutor {
      * n: n rows were updated, 0: no rows were touched.
      */
     public int[] executeBatchSql( List<String> queries ) {
-        polyconnection.openIfNeeded();
+        polyphenyConnection.openIfNeeded();
         try {
-            polyconnection.beginTransaction();
-            try ( Statement stmt = polyconnection.getConnection().createStatement() ) {
+            polyphenyConnection.beginTransaction();
+            try ( Statement stmt = polyphenyConnection.getConnection().createStatement() ) {
                 for ( String query : queries ) {
                     String first = query.trim().toUpperCase();
                     if ( first.startsWith( "SELECT" ) ) {
@@ -999,11 +1520,11 @@ public class QueryExecutor {
                     stmt.addBatch( query );
                 }
                 int[] result = stmt.executeBatch();
-                polyconnection.commitTransaction();
+                polyphenyConnection.commitTransaction();
                 return result;   // return directly
             } catch ( SQLException e ) {
                 try {
-                    polyconnection.rollbackTransaction();
+                    polyphenyConnection.rollbackTransaction();
                 } catch ( Exception rollbackException ) {
                     // Propagate both the batch failure AND the rollback failure → User must be made
                     throw new RuntimeException( "SQL batch failed AND rollback failed: " + rollbackException.getMessage(), e );
@@ -1011,7 +1532,7 @@ public class QueryExecutor {
                 throw translateException( e );
             } catch ( Exception e ) {
                 try {
-                    polyconnection.rollbackTransaction();
+                    polyphenyConnection.rollbackTransaction();
                 } catch ( Exception rollbackEx ) {
                     // Propagate both the batch failure AND the rollback failure → User must be made
                     throw new RuntimeException( "SQL batch failed AND rollback failed: " + rollbackEx.getMessage(), e );
@@ -1038,22 +1559,59 @@ public class QueryExecutor {
      * the documents or scalar results (as JSON strings) returned by the respective query.
      */
     public List<List<String>> executeBatchMongo( String namespace, List<String> queries ) {
-        polyconnection.openIfNeeded();
+        polyphenyConnection.openIfNeeded();
         List<List<String>> results = new ArrayList<>();
         try {
-            polyconnection.beginTransaction();
+            polyphenyConnection.beginTransaction();
 
             for ( String query : queries ) {
-                @SuppressWarnings("unchecked") List<String> result = (List<String>) executeMongo( "mongo", namespace, query );
+                @SuppressWarnings("unchecked") List<String> result = (List<String>) executeMongo( namespace, query );
                 results.add( result );
             }
 
-            polyconnection.commitTransaction();  // commit if all succeeded
+            polyphenyConnection.commitTransaction();  // commit if all succeeded
             return results;
 
         } catch ( Exception e ) {
             try {
-                polyconnection.rollbackTransaction();  // rollback if anything failed
+                polyphenyConnection.rollbackTransaction();  // rollback if anything failed
+            } catch ( Exception rollbackEx ) {
+                throw new RuntimeException( "Rollback failed after batch error", rollbackEx );
+            }
+            throw new RuntimeException( "Batch execution failed", e );
+        }
+    }
+
+
+    /**
+     * @Description
+     * This function is capable of executing a List of Mongo statements in one single Matlab-Java crossing.
+     * Each query is executed individually via the execute(...) method. The result of each query will be a List<String>
+     * containing the JSON-encoded documents or scalars (as JSON strings). All individual query results are then grouped
+     * into an outer List, which represents the batch result.
+     * 
+     * @param namespace The Mongo namespace (e.g. database / collection context).
+     * @param queries The list of Mongo query strings to be executed.
+     * @return List<List<String>> result An outer list with one entry per query. Each entry is a List<String> containing
+     * the documents or scalar results (as JSON strings) returned by the respective query.
+     */
+    public List<List<String>> executeBatchCypher( String namespace, List<String> queries ) {
+        polyphenyConnection.openIfNeeded();
+        List<List<String>> results = new ArrayList<>();
+        try {
+            polyphenyConnection.beginTransaction();
+
+            for ( String query : queries ) {
+                @SuppressWarnings("unchecked") List<String> result = (List<String>) executeCypher( namespace, query );
+                results.add( result );
+            }
+
+            polyphenyConnection.commitTransaction();  // commit if all succeeded
+            return results;
+
+        } catch ( Exception e ) {
+            try {
+                polyphenyConnection.rollbackTransaction();  // rollback if anything failed
             } catch ( Exception rollbackEx ) {
                 throw new RuntimeException( "Rollback failed after batch error", rollbackEx );
             }

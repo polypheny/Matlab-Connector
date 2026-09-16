@@ -25,7 +25,7 @@ public class QueryExecutorTestMQL {
 
         try {
             myexecutor.executeSql( "CREATE DOCUMENT NAMESPACE IF NOT EXISTS mongotest" );
-            myexecutor.executeMongo( "mongo", "mongotest", "db.createCollection(\"unittest_collection\")" );
+            myexecutor.executeMongo( "mongotest", "db.createCollection(\"unittest_collection\")" );
         } catch ( Exception ignoredException ) {
         }
     }
@@ -34,7 +34,7 @@ public class QueryExecutorTestMQL {
     @AfterAll
     static void tearDownNamespaceAndCollection() {
         try {
-            myexecutor.executeMongo( "mongo", "mongotest", "db.unittest_collection.drop()" );
+            myexecutor.executeMongo( "mongotest", "db.unittest_collection.drop()" );
             myexecutor.executeSql( "DROP NAMESPACE IF EXISTS mongotest" );
         } catch ( Exception ignored ) {
         }
@@ -45,7 +45,7 @@ public class QueryExecutorTestMQL {
     @BeforeEach
     void clearCollection() {
         try {
-            myexecutor.executeMongo( "mongo", "mongotest", "db.unittest_collection.deleteMany({})" );
+            myexecutor.executeMongo( "mongotest", "db.unittest_collection.deleteMany({})" );
         } catch ( Exception ignored ) {
         }
     }
@@ -54,7 +54,7 @@ public class QueryExecutorTestMQL {
     @AfterEach
     void clearCollectionAfter() {
         try {
-            myexecutor.executeMongo( "mongo", "mongotest", "db.unittest_collection.deleteMany({})" );
+            myexecutor.executeMongo( "mongotest", "db.unittest_collection.deleteMany({})" );
         } catch ( Exception ignored ) {
         }
     }
@@ -64,41 +64,41 @@ public class QueryExecutorTestMQL {
     void testDeleteManyRemovesAllDocs() {
         // Arrange: create namespace & collection
         myconnection.openIfNeeded();
-        myexecutor.executeMongo( "mongo", "mongotest", "db.unittest_collection.drop()" );
-        myexecutor.executeMongo( "mongo", "mongotest", "db.createCollection(\"unittest_collection\")" );
+        myexecutor.executeMongo( "mongotest", "db.unittest_collection.drop()" );
+        myexecutor.executeMongo( "mongotest", "db.createCollection(\"unittest_collection\")" );
 
         // Insert 3 docs
-        myexecutor.executeMongo( "mongo", "mongotest", "db.unittest_collection.insertOne({\"id\":1,\"name\":\"Alice\"})" );
-        myexecutor.executeMongo( "mongo", "mongotest", "db.unittest_collection.insertOne({\"id\":2,\"name\":\"Bob\"})" );
-        myexecutor.executeMongo( "mongo", "mongotest", "db.unittest_collection.insertOne({\"id\":3,\"name\":\"Ciri\"})" );
+        myexecutor.executeMongo( "mongotest", "db.unittest_collection.insertOne({\"id\":1,\"name\":\"Alice\"})" );
+        myexecutor.executeMongo( "mongotest", "db.unittest_collection.insertOne({\"id\":2,\"name\":\"Bob\"})" );
+        myexecutor.executeMongo( "mongotest", "db.unittest_collection.insertOne({\"id\":3,\"name\":\"Ciri\"})" );
 
         // Act: delete all
-        Object ack = myexecutor.executeMongo( "mongo", "mongotest", "db.unittest_collection.deleteMany({})" );
+        Object ack = myexecutor.executeMongo( "mongotest", "db.unittest_collection.deleteMany({})" );
 
         // Assert: ack JSON contains deletedCount:3
         assertTrue( ack.toString().contains( "\"updateCount\":3" ), "Expected 3 deletions, got: " + ack );
         // Verify collection is empty
-        @SuppressWarnings("unchecked") List<String> docs = (List<String>) myexecutor.executeMongo( "mongo", "mongotest", "db.unittest_collection.find({})" );
+        @SuppressWarnings("unchecked") List<String> docs = (List<String>) myexecutor.executeMongo( "mongotest", "db.unittest_collection.find({})" );
         assertEquals( 0, docs.size(), "Collection should be empty after deleteMany({})" );
     }
 
 
     @Test
     void testInsertandDrop() {
-        Object result = myexecutor.executeMongo( "mongo", "mongotest", "db.unittest_collection.find({})" );
+        Object result = myexecutor.executeMongo( "mongotest", "db.unittest_collection.find({})" );
         assertTrue( result instanceof List, "Expected a List<String>" );
         List<String> docs = (List<String>) result;
         assertEquals( 0, docs.size() );
 
-        myexecutor.executeMongo( "mongo", "mongotest", "db.unittest_collection.insertOne({\"age\":14})" );
-        result = myexecutor.executeMongo( "mongo", "mongotest", "db.unittest_collection.find({\"age\":14})" );
+        myexecutor.executeMongo( "mongotest", "db.unittest_collection.insertOne({\"age\":14})" );
+        result = myexecutor.executeMongo( "mongotest", "db.unittest_collection.find({\"age\":14})" );
 
         docs = (List<String>) result;
         assertEquals( 1, docs.size() );
         assertTrue( docs.get( 0 ).contains( "\"age\":14" ) );
 
-        myexecutor.executeMongo( "mongo", "mongotest", "db.unittest_collection.deleteMany({})" );
-        result = myexecutor.executeMongo( "mongo", "mongotest", "db.unittest_collection.find({\"age\": {\"$eq\": 14}})" );
+        myexecutor.executeMongo( "mongotest", "db.unittest_collection.deleteMany({})" );
+        result = myexecutor.executeMongo( "mongotest", "db.unittest_collection.find({\"age\": {\"$eq\": 14}})" );
         docs = (List<String>) result;
         assertEquals( 0, docs.size() );
     }
@@ -106,11 +106,11 @@ public class QueryExecutorTestMQL {
 
     @Test
     void testInsertManyAndNestedDocument() {
-        myexecutor.executeMongo( "mongo", "mongotest", "db.unittest_collection.insertOne({\"age\":14})" );
-        myexecutor.executeMongo( "mongo", "mongotest", "db.unittest_collection.insertOne({\"age\":20})" );
-        myexecutor.executeMongo( "mongo", "mongotest", "db.unittest_collection.insertOne({\"age\":24})" );
-        myexecutor.executeMongo( "mongo", "mongotest", "db.unittest_collection.insertOne({\"age\":30, \"adress\": {\"Country\": \"Switzerland\", \"Code\": 4051}})" );
-        Object result = myexecutor.executeMongo( "mongo", "mongotest", "db.unittest_collection.find({\"age\": {$gt:29}})" );
+        myexecutor.executeMongo( "mongotest", "db.unittest_collection.insertOne({\"age\":14})" );
+        myexecutor.executeMongo( "mongotest", "db.unittest_collection.insertOne({\"age\":20})" );
+        myexecutor.executeMongo( "mongotest", "db.unittest_collection.insertOne({\"age\":24})" );
+        myexecutor.executeMongo( "mongotest", "db.unittest_collection.insertOne({\"age\":30, \"adress\": {\"Country\": \"Switzerland\", \"Code\": 4051}})" );
+        Object result = myexecutor.executeMongo( "mongotest", "db.unittest_collection.find({\"age\": {$gt:29}})" );
 
         assertTrue( result instanceof List, "expected a List<String> for DocumentResult" );
         @SuppressWarnings("unchecked") List<String> docs = (List<String>) result;
@@ -121,16 +121,16 @@ public class QueryExecutorTestMQL {
 
     @Test
     void testBooleanField() {
-        myexecutor.executeMongo( "mongo", "mongotest", "db.unittest_collection.insertOne({\"flag\":true})" );
-        @SuppressWarnings("unchecked") List<String> docs = (List<String>) myexecutor.executeMongo( "mongo", "mongotest", "db.unittest_collection.find({})" );
+        myexecutor.executeMongo( "mongotest", "db.unittest_collection.insertOne({\"flag\":true})" );
+        @SuppressWarnings("unchecked") List<String> docs = (List<String>) myexecutor.executeMongo( "mongotest", "db.unittest_collection.find({})" );
         assertTrue( docs.get( 0 ).contains( "\"flag\":true" ) );
     }
 
 
     @Test
     void testIntegerAgeField() {
-        myexecutor.executeMongo( "mongo", "mongotest", "db.unittest_collection.insertOne({\"age\":42})" );
-        @SuppressWarnings("unchecked") List<String> docs = (List<String>) myexecutor.executeMongo( "mongo", "mongotest", "db.unittest_collection.find({})" );
+        myexecutor.executeMongo( "mongotest", "db.unittest_collection.insertOne({\"age\":42})" );
+        @SuppressWarnings("unchecked") List<String> docs = (List<String>) myexecutor.executeMongo( "mongotest", "db.unittest_collection.find({})" );
         assertEquals( 1, docs.size() );
         assertTrue( docs.get( 0 ).contains( "\"age\":42" ) );
     }
@@ -138,8 +138,8 @@ public class QueryExecutorTestMQL {
 
     @Test
     void testStringField() {
-        myexecutor.executeMongo( "mongo", "mongotest", "db.unittest_collection.insertOne({\"name\":\"Alice\"})" );
-        @SuppressWarnings("unchecked") List<String> docs = (List<String>) myexecutor.executeMongo( "mongo", "mongotest", "db.unittest_collection.find({})" );
+        myexecutor.executeMongo( "mongotest", "db.unittest_collection.insertOne({\"name\":\"Alice\"})" );
+        @SuppressWarnings("unchecked") List<String> docs = (List<String>) myexecutor.executeMongo( "mongotest", "db.unittest_collection.find({})" );
         assertEquals( 1, docs.size() );
         assertTrue( docs.get( 0 ).contains( "\"name\":\"Alice\"" ) );
     }
@@ -147,8 +147,8 @@ public class QueryExecutorTestMQL {
 
     @Test
     void testLongField() {
-        myexecutor.executeMongo( "mongo", "mongotest", "db.unittest_collection.insertOne({\"big\":1111111111111111111})" );
-        Object r = myexecutor.executeMongo( "mongo", "mongotest", "db.unittest_collection.find({})" );
+        myexecutor.executeMongo( "mongotest", "db.unittest_collection.insertOne({\"big\":1111111111111111111})" );
+        Object r = myexecutor.executeMongo( "mongotest", "db.unittest_collection.find({})" );
         @SuppressWarnings("unchecked") List<String> docs = (List<String>) r;
         assertEquals( 1, docs.size() );
         System.out.println( docs.get( 0 ) );
@@ -158,8 +158,8 @@ public class QueryExecutorTestMQL {
 
     @Test
     void testDoubleField() {
-        myexecutor.executeMongo( "mongo", "mongotest", "db.unittest_collection.insertOne({\"pi\":3.14159})" );
-        Object r = myexecutor.executeMongo( "mongo", "mongotest", "db.unittest_collection.find({})" );
+        myexecutor.executeMongo( "mongotest", "db.unittest_collection.insertOne({\"pi\":3.14159})" );
+        Object r = myexecutor.executeMongo( "mongotest", "db.unittest_collection.find({})" );
         @SuppressWarnings("unchecked") List<String> docs = (List<String>) r;
         assertEquals( 1, docs.size() );
         assertTrue( docs.get( 0 ).contains( "\"pi\":3.14159" ) );
@@ -168,10 +168,10 @@ public class QueryExecutorTestMQL {
 
     @Test
     void testCountDocumentsReturnsStringArray() {
-        myexecutor.executeMongo( "mongo", "mongotest",
+        myexecutor.executeMongo( "mongotest",
                 "db.unittest_collection.insertOne({\"name\":\"Bob\"})" );
 
-        Object result = myexecutor.executeMongo( "mongo", "mongotest",
+        Object result = myexecutor.executeMongo( "mongotest",
                 "db.unittest_collection.countDocuments({})" );
 
         assertTrue( result instanceof List, "result should be a List<String>" );
@@ -184,8 +184,8 @@ public class QueryExecutorTestMQL {
 
     @Test
     void testListElementClasses() {
-        myexecutor.executeMongo( "mongo", "mongotest", "db.unittest_collection.insertOne({\"mixed\":[{\"bar\":2},1,\"foo\"]})" );
-        Object result = myexecutor.executeMongo( "mongo", "mongotest", "db.unittest_collection.find({})" );
+        myexecutor.executeMongo( "mongotest", "db.unittest_collection.insertOne({\"mixed\":[{\"bar\":2},1,\"foo\"]})" );
+        Object result = myexecutor.executeMongo( "mongotest", "db.unittest_collection.find({})" );
         @SuppressWarnings("unchecked") List<String> docs = (List<String>) result;
         System.out.println( docs.get( 0 ) );
     }
@@ -193,8 +193,8 @@ public class QueryExecutorTestMQL {
 
     @Test
     void testArrayField() {
-        myexecutor.executeMongo( "mongo", "mongotest", "db.unittest_collection.insertOne({\"scores\":[1,2,3]})" );
-        Object result = myexecutor.executeMongo( "mongo", "mongotest", "db.unittest_collection.find({})" );
+        myexecutor.executeMongo( "mongotest", "db.unittest_collection.insertOne({\"scores\":[1,2,3]})" );
+        Object result = myexecutor.executeMongo( "mongotest", "db.unittest_collection.find({})" );
         @SuppressWarnings("unchecked") List<String> docs = (List<String>) result;
         assertEquals( 1, docs.size() );
         assertTrue( docs.get( 0 ).contains( "\"scores\":[1.0,2.0,3.0]" ) );
@@ -204,7 +204,7 @@ public class QueryExecutorTestMQL {
     @SuppressWarnings("unchecked")
     @Test
     void testFindOnEmptyCollectionReturnsEmptyArray() {
-        Object result = myexecutor.executeMongo( "mongo", "mongotest", "db.unittest_collection.find({})" );
+        Object result = myexecutor.executeMongo( "mongotest", "db.unittest_collection.find({})" );
         assertTrue( result instanceof List, "expected List<String> even for empty cursor" );
         List<String> docs = (List<String>) result;
         assertEquals( 0, docs.size() );
@@ -213,12 +213,12 @@ public class QueryExecutorTestMQL {
 
     @Test
     void testInsertManyAndFindMultiple() {
-        myexecutor.executeMongo( "mongo", "mongotest",
+        myexecutor.executeMongo( "mongotest",
                 "db.unittest_collection.insertOne({\"id\":10,\"name\":\"A\"})" );
-        myexecutor.executeMongo( "mongo", "mongotest",
+        myexecutor.executeMongo( "mongotest",
                 "db.unittest_collection.insertOne({\"id\":11,\"name\":\"B\"})" );
 
-        Object result = myexecutor.executeMongo( "mongo", "mongotest",
+        Object result = myexecutor.executeMongo( "mongotest",
                 "db.unittest_collection.find({})" );
 
         assertTrue( result instanceof List );
@@ -276,14 +276,14 @@ public class QueryExecutorTestMQL {
         String badQuery = "db.unittest_collection.insertOne({\"foo\":123)"; // typo
 
         RuntimeException runtimeException = assertThrows( RuntimeException.class, () -> {
-            myexecutor.executeMongo( "mongo", "mongotest", badQuery );
+            myexecutor.executeMongo( "mongotest", badQuery );
         } );
         assertTrue( runtimeException.getMessage().contains( "Syntax error" ) ||
                 runtimeException.getMessage().contains( "execution failed" ),
                 "Exception message should indicate syntax error" );
 
         assertThrows( Exception.class, () -> {
-            myexecutor.executeMongo( "mongo", "mongotest", badQuery );
+            myexecutor.executeMongo( "mongotest", badQuery );
         } );
     }
 
@@ -296,7 +296,7 @@ public class QueryExecutorTestMQL {
                 + "db.people.find({})";
 
         assertThrows( Exception.class, () -> {
-            myexecutor.executeMongo( "mongo", "mongotest", illegal_multiquery );
+            myexecutor.executeMongo( "mongotest", illegal_multiquery );
         }, "Polypheny should not support multi-statement MongoQL with ';'" );
     }
 
@@ -313,10 +313,10 @@ public class QueryExecutorTestMQL {
             PolyStatement stmt = polyConn.createPolyStatement();
     
             // Insert Alice with id=1
-            stmt.execute( "mongotest", "mongo", "db.mongotest.insertOne({\"id\": 1, \"name\": \"Alice\"})" );
+            stmt.execute( "mongotest",  "db.mongotest.insertOne({\"id\": 1, \"name\": \"Alice\"})" );
     
             // Verify Alice is visible before rollback
-            Result preRes = stmt.execute( "mongotest", "mongo", "db.mongotest.find({\"id\": 1})" );
+            Result preRes = stmt.execute( "mongotest",  "db.mongotest.find({\"id\": 1})" );
             DocumentResult preDocs = preRes.unwrap( DocumentResult.class );
             assertTrue( preDocs.iterator().hasNext(), "Inserted document should be visible before rollback" );
     
@@ -330,7 +330,7 @@ public class QueryExecutorTestMQL {
         // After rollback, Alice should not exist
         PolyConnection polyConn = conn.unwrap( PolyConnection.class );
         PolyStatement ps = polyConn.createPolyStatement();
-        Result res = ps.execute( "mongotest", "mongo", "db.mongotest.find({\"id\": 1})" );
+        Result res = ps.execute( "mongotest",  "db.mongotest.find({\"id\": 1})" );
     
         DocumentResult docs = res.unwrap( DocumentResult.class );
         boolean hasDoc = docs.iterator().hasNext();
@@ -358,9 +358,40 @@ public class QueryExecutorTestMQL {
 
         // After rollback, none of the documents should exist
         @SuppressWarnings("unchecked") List<String> docs = (List<String>) myexecutor.executeMongo(
-                "mongo", "mongotest", "db.unittest_collection.find({\"id\": {\"$gte\": 0, \"$lte\": 100}})" );
+                "mongotest", "db.unittest_collection.find({\"id\": {\"$gte\": 0, \"$lte\": 100}})" );
 
         assertEquals( 0, docs.size(), "Rollback should have undone all inserts when one failed" );
+    }
+
+
+    @Test
+    void testBatchScalability1000() {
+        // 1. Setup: Clean collection
+        myexecutor.executeMongo( "mongotest", "db.unittest_collection.drop()" );
+        myexecutor.executeMongo( "mongotest", "db.createCollection(\"unittest_collection\")" );
+
+        int N = 1000;
+        List<String> queries = new ArrayList<>();
+
+        // 2. Prepare 1000 queries
+        for ( int j = 1; j <= N; j++ ) {
+            queries.add( String.format( "db.unittest_collection.insertOne({\"id\":%d, \"val\":\"data_%d\"})", j, j ) );
+        }
+
+        // 3. Execute batch
+        myexecutor.executeBatchMongo( "mongotest", queries );
+
+        // 4. Verify count
+        @SuppressWarnings("unchecked") List<String> countResult = (List<String>) myexecutor.executeMongo( "mongotest", "db.unittest_collection.countDocuments({})" );
+        assertTrue( countResult.get( 0 ).contains( "\"count\":" + N ),
+                "Expected " + N + " documents, got: " + countResult.get( 0 ) );
+
+        // 5. Retrieve all and verify count
+        @SuppressWarnings("unchecked") List<String> docs = (List<String>) myexecutor.executeMongo( "mongotest", "db.unittest_collection.find({})" );
+
+        assertEquals( N, docs.size(), "Should retrieve exactly " + N + " documents" );
+        assertTrue( docs.get( 0 ).contains( "\"id\":1" ), "First document ID mismatch" );
+        assertTrue( docs.get( docs.size() - 1 ).contains( "\"id\":" + N ), "Last document ID mismatch" );
     }
 
 }

@@ -65,6 +65,14 @@ public class QueryExecutorTestSQL {
 
     @BeforeEach
     void clearTable() {
+        try {
+            myexecutor.executeMongo( "shop", "db.orders.drop()" );
+        } catch ( Exception ignored ) {
+        }
+        try {
+            myexecutor.executeMongo( "shop", "db.createCollection(\"orders\")" );
+        } catch ( Exception ignored ) {
+        }
         myexecutor.executeSql( "DELETE FROM unittest_namespace.unittest_table" );
         myexecutor.executeSql( "DELETE FROM unittest_namespace.batch_table" );
     }
@@ -72,6 +80,14 @@ public class QueryExecutorTestSQL {
 
     @AfterEach
     void clearTableAfter() {
+        try {
+            myexecutor.executeMongo( "shop", "db.orders.drop()" );
+        } catch ( Exception ignored ) {
+        }
+        try {
+            myexecutor.executeMongo( "shop", "db.createCollection(\"orders\")" );
+        } catch ( Exception ignored ) {
+        }
         myexecutor.executeSql( "DELETE FROM unittest_namespace.unittest_table" );
         myexecutor.executeSql( "DELETE FROM unittest_namespace.batch_table" );
     }
@@ -207,11 +223,11 @@ public class QueryExecutorTestSQL {
 
 
     @Test
-    void testCrossModelQuery_SQL_MQL() {
-        myexecutor.executeMongo( "mongo", "shop", "db.createCollection(\"orders\")" );
-        myexecutor.executeMongo( "mongo", "shop", "db.orders.insert({customername: \"Alice\",product: \"laptop\", price: 799.99})" );
-        myexecutor.executeMongo( "mongo", "shop", "db.orders.insert({customername: \"Alice\",product: \"phone\", price: 299.99})" );
-        myexecutor.executeMongo( "mongo", "shop", "db.orders.insert({ customername: \"Bob\", product: \"mobile\", price: 299.99 });" );
+    void testCrossModelQuery_SQL_MQL1() {
+        myexecutor.executeMongo( "shop", "db.createCollection(\"orders\")" );
+        myexecutor.executeMongo( "shop", "db.orders.insert({customername: \"Alice\",product: \"laptop\", price: 799.99})" );
+        myexecutor.executeMongo( "shop", "db.orders.insert({customername: \"Alice\",product: \"phone\", price: 299.99})" );
+        myexecutor.executeMongo( "shop", "db.orders.insert({ customername: \"Bob\", product: \"mobile\", price: 299.99 });" );
         myexecutor.executeSql( "INSERT INTO unittest_namespace.unittest_table VALUES (1, 'Alice')" );
         Object result = myexecutor.executeSql( "SELECT t.name, t.id, o.d FROM unittest_namespace.unittest_table t JOIN shop.orders o ON t.name = JSON_VALUE(o.d, 'lax $.customername') WHERE t.name = 'Alice'" );
         Object[] arr = (Object[]) result; //gets the Object[]{ colNames, instantiatedColumnTypes, resultColumns }; created by handleResultSet
@@ -233,6 +249,50 @@ public class QueryExecutorTestSQL {
         System.out.println( Arrays.toString( secondCol ) );
         System.out.println( Arrays.toString( thirdCol ) );
 
+    }
+
+
+    @Test
+    void testCrossModelQuery_SQL_MQL() {
+        myexecutor.executeMongo( "shop", "db.createCollection(\"orders\")" );
+        myexecutor.executeMongo( "shop", "db.orders.insert({customername: \"Alice\", product: \"laptop\", price: 799.99})" );
+        myexecutor.executeMongo( "shop", "db.orders.insert({customername: \"Alice\", product: \"phone\", price: 299.99})" );
+        myexecutor.executeMongo( "shop", "db.orders.insert({customername: \"Bob\", product: \"mobile\", price: 299.99})" );
+        myexecutor.executeSql( "INSERT INTO unittest_namespace.unittest_table VALUES (1, 'Alice')" );
+
+        Object result = myexecutor.executeSql(
+                "SELECT t.name, t.id, JSON_VALUE(o.d, 'lax $.product') AS product " +
+                        "FROM unittest_namespace.unittest_table t " +
+                        "JOIN shop.orders o " +
+                        "ON t.name = JSON_VALUE(o.d, 'lax $.customername') " +
+                        "WHERE t.name = 'Alice'"
+        );
+
+        assertNotNull( result, "Cross-model query should return results" );
+
+        Object[] arr = (Object[]) result;
+        String[] colNames = (String[]) arr[0];
+        String[] colTypes = (String[]) arr[1];
+        Object[] columns = (Object[]) arr[2];
+
+        // Column names
+        assertArrayEquals( new String[]{ "name", "id", "product" }, colNames );
+
+        // Should return 2 rows — Alice has 2 orders
+        String[] nameCol = (String[]) columns[0];
+        double[] idCol = (double[]) columns[1];
+        String[] productCol = (String[]) columns[2];
+
+        assertEquals( 2, nameCol.length, "Alice has 2 orders" );
+        assertTrue( Arrays.asList( productCol ).contains( "laptop" ) );
+        assertTrue( Arrays.asList( productCol ).contains( "phone" ) );
+        assertEquals( 1.0, idCol[0] );
+        assertEquals( "Alice", nameCol[0] );
+        assertEquals( 2, nameCol.length, "Should have exactly 2 rows for Alice" );
+        assertEquals( 2, nameCol.length, "Alice should have 2 orders" );
+        System.out.println( "Row count: " + nameCol.length );
+        System.out.println( "Name col: " + Arrays.toString( nameCol ) );
+        System.out.println( "Product col: " + Arrays.toString( productCol ) );
     }
 
 
@@ -457,6 +517,134 @@ public class QueryExecutorTestSQL {
 
         assertEquals( 1, idVal.asInt() );
         assertEquals( "Alice", nameVal.asString() );
+    }
+
+
+    @Test
+    void testBatchScalability1000() {
+        // 1. Clean table
+        myexecutor.executeSql( "DELETE FROM unittest_namespace.batch_table" );
+
+        int N = 1000;
+        List<String> queries = new ArrayList<>();
+
+        // 2. Prepare 1000 inserts
+        for ( int j = 1; j <= N; j++ ) {
+            queries.add( String.format(
+                    "INSERT INTO unittest_namespace.batch_table VALUES (%d, 'name_%d', 'M', DATE '1990-01-15', %d)",
+                    j, j, 1000 + j ) );
+        }
+
+        // 3. Execute batch
+        int[] counts = myexecutor.executeBatchSql( queries );
+
+        // 4. Verify batch returned N results
+        assertEquals( N, counts.length, "Batch should return " + N + " results" );
+        for ( int c : counts ) {
+            assertEquals( 1, c, "Each INSERT should affect exactly 1 row" );
+        }
+
+        // 5. Verify count via SELECT
+        Object result = myexecutor.executeSql( "SELECT COUNT(*) FROM unittest_namespace.batch_table" );
+        Object[] arr = (Object[]) result;
+        Object[] columns = (Object[]) arr[2];
+        double rowCount = ((double[]) columns[0])[0];
+        assertEquals( 1000.0, rowCount, "Table should contain 1000 rows after batch insert" );
+    }
+
+
+    @Test
+    void testCrossModelQuery_Scalability() throws Exception {
+        // Setup: 1000 SQL rows + 1000 Mongo docs
+        myexecutor.executeMongo( "shop", "db.orders.drop()" );
+        myexecutor.executeMongo( "shop", "db.createCollection(\"orders\")" );
+
+        int N = 50000;
+
+        // Insert N SQL rows
+        List<String> sqlQueries = new ArrayList<>();
+        for ( int i = 1; i <= N; i++ ) {
+            sqlQueries.add( String.format(
+                    "INSERT INTO unittest_namespace.unittest_table VALUES (%d, 'user_%d')", i, i ) );
+        }
+        myexecutor.executeBatchSql( sqlQueries );
+
+        // Insert N Mongo docs
+        List<String> mongoQueries = new ArrayList<>();
+        for ( int i = 1; i <= N; i++ ) {
+            mongoQueries.add( String.format( Locale.US,
+                    "db.orders.insertOne({\"id\":%d, \"name\":\"user_%d\", \"value\":%.2f})",
+                    i, i, i * 1.5 ) );
+        }
+        myexecutor.executeBatchMongo( "shop", mongoQueries );
+
+        // Time the cross-model join
+        long start = System.currentTimeMillis();
+        Object result = myexecutor.executeSql(
+                "SELECT t.id, t.name, JSON_VALUE(o.d, 'lax $.value') AS val " +
+                        "FROM unittest_namespace.unittest_table t " +
+                        "JOIN shop.orders o " +
+                        "ON t.name = JSON_VALUE(o.d, 'lax $.name')"
+        );
+        long elapsed = System.currentTimeMillis() - start;
+
+        assertNotNull( result );
+        Object[] arr = (Object[]) result;
+        Object[] columns = (Object[]) arr[2];
+        double[] idCol = (double[]) columns[0];
+
+        System.out.println( "Rows returned: " + idCol.length );
+        System.out.println( "Cross-model join time: " + elapsed + " ms" );
+
+        assertEquals( N, idCol.length, "Should return " + N + " rows" );
+    }
+
+
+    @Test
+    void testCrossModelQuery_RealisticDemo() throws Exception {
+        myexecutor.executeMongo( "shop", "db.orders.drop()" );
+        myexecutor.executeMongo( "shop", "db.createCollection(\"orders\")" );
+
+        int N = 10;
+
+        // Insert SQL rows
+        List<String> sqlQueries = new ArrayList<>();
+        for ( int i = 1; i <= N; i++ ) {
+            sqlQueries.add( String.format(
+                    "INSERT INTO unittest_namespace.unittest_table VALUES (%d, 'user_%d')", i, i ) );
+        }
+        myexecutor.executeBatchSql( sqlQueries );
+
+        // Insert Mongo docs
+        List<String> mongoQueries = new ArrayList<>();
+        for ( int i = 1; i <= N; i++ ) {
+            mongoQueries.add( String.format( Locale.US,
+                    "db.orders.insertOne({\"id\":%d, \"name\":\"user_%d\", \"score\":%.2f})",
+                    i, i, i * 1.5 ) );
+        }
+        myexecutor.executeBatchMongo( "shop", mongoQueries );
+
+        // Simulate cold query — wait a moment
+        Thread.sleep( 3000 );
+
+        // Time only the join query
+        long start = System.currentTimeMillis();
+        Object result = myexecutor.executeSql(
+                "SELECT t.id, t.name, JSON_VALUE(o.d, 'lax $.score') AS score " +
+                        "FROM unittest_namespace.unittest_table t " +
+                        "JOIN shop.orders o " +
+                        "ON t.name = JSON_VALUE(o.d, 'lax $.name')"
+        );
+        long elapsed = System.currentTimeMillis() - start;
+
+        Object[] arr = (Object[]) result;
+        Object[] columns = (Object[]) arr[2];
+        double[] idCol = (double[]) columns[0];
+
+        System.out.println( "Rows returned: " + idCol.length );
+        System.out.println( "Join query time: " + elapsed + " ms" );
+
+        assertEquals( N, idCol.length );
     }
 
 }

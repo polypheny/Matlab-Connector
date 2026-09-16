@@ -9,35 +9,22 @@ classdef PolyphenyWrapperTestSQL < matlab.unittest.TestCase
             % Open connection once for all tests
             testCase.conn = polypheny.Polypheny("localhost",20590,"pa","");
 
-            % Drop leftovers if they exist
             try
-                testCase.conn.query("sql","unittest_namespace", ...
-                    "DROP TABLE IF EXISTS unittest_namespace.unittest_table");
-                testCase.conn.query("sql","unittest_namespace", ...
-                    "DROP NAMESPACE IF EXISTS unittest_namespace");
+                testCase.conn.query("sql","","DROP TABLE IF EXISTS unittest_namespace.unittest_table");
+                testCase.conn.query("sql","", "DROP NAMESPACE IF EXISTS unittest_namespace" );
+                testCase.conn.query("sql","", "DROP NAMESPACE IF EXISTS shop" );
             catch
             end
 
-            % Create namespace + table for execute()
-            testCase.conn.query("sql","", ...
-                "CREATE NAMESPACE unittest_namespace");
-            testCase.conn.query("sql","unittest_namespace", ...
-                "CREATE TABLE unittest_namespace.unittest_table (id INT NOT NULL, name VARCHAR(100), PRIMARY KEY(id))");
+            testCase.conn.query("sql","", "CREATE DOCUMENT NAMESPACE IF NOT EXISTS shop" );
+            testCase.conn.query("sql","", "CREATE SCHEMA unittest_namespace" );
+            testCase.conn.query("sql","", "CREATE TABLE unittest_namespace.unittest_table (id INT NOT NULL, name VARCHAR(100), PRIMARY KEY(id))" );
 
-            % Drop and recreate batch_table
             try
-                testCase.conn.query("sql","unittest_namespace", ...
-                    "DROP TABLE IF EXISTS unittest_namespace.batch_table");
+                testCase.conn.query("sql","","DROP TABLE IF EXISTS unittest_namespace.batch_table" );
             catch
             end
-            testCase.conn.query("sql","unittest_namespace", ...
-                "CREATE TABLE unittest_namespace.batch_table (" + ...
-                "emp_id INT NOT NULL, " + ...
-                "name VARCHAR(100), " + ...
-                "gender VARCHAR(10), " + ...
-                "birthday DATE, " + ...
-                "employee_id INT, " + ...
-                "PRIMARY KEY(emp_id))");
+            testCase.conn.query("sql","", "CREATE TABLE unittest_namespace.batch_table (" + "emp_id INT NOT NULL, " + "name VARCHAR(100), " + "gender VARCHAR(10), " + "birthday DATE, " + "employee_id INT, " + "PRIMARY KEY(emp_id))" );
         end
     end
 
@@ -45,12 +32,11 @@ classdef PolyphenyWrapperTestSQL < matlab.unittest.TestCase
         function tearDownNamespaceAndTable(testCase)
             % Cleanup after all tests
             try
-                testCase.conn.query("sql","unittest_namespace", ...
-                    "DROP TABLE IF EXISTS unittest_namespace.unittest_table");
-                testCase.conn.query("sql","unittest_namespace", ...
-                    "DROP TABLE IF EXISTS unittest_namespace.batch_table");
-                testCase.conn.query("sql","", ...
-                    "DROP NAMESPACE IF EXISTS unittest_namespace");
+                testCase.conn.query("sql","", "DROP TABLE IF EXISTS unittest_namespace.unittest_table" );
+                testCase.conn.query("sql","", "DROP TABLE IF EXISTS unittest_namespace.batch_table" );
+                testCase.conn.query("sql","", "DROP NAMESPACE IF EXISTS unittest_namespace" );
+                testCase.conn.query("sql","", "DROP NAMESPACE IF EXISTS shop" );
+                myconnection.close();
             catch
             end
             testCase.conn.close();
@@ -61,9 +47,9 @@ classdef PolyphenyWrapperTestSQL < matlab.unittest.TestCase
         function clearTables(testCase)
             % Clear before each test
             try
-                testCase.conn.query("sql","unittest_namespace", ...
+                testCase.conn.query("sql","", ...
                     "DELETE FROM unittest_namespace.unittest_table");
-                testCase.conn.query("sql","unittest_namespace", ...
+                testCase.conn.query("sql","", ...
                     "DELETE FROM unittest_namespace.batch_table");
             catch
             end
@@ -86,16 +72,18 @@ classdef PolyphenyWrapperTestSQL < matlab.unittest.TestCase
     methods(Test)
         function testScalarLiteral(testCase)
             r = testCase.conn.query("sql","","SELECT 42 AS answer");
-            testCase.verifyEqual(r,42);
+            disp(r(1,1))
+            testCase.verifyEqual(r{1,1},42);
         end
 
+        
         function testEmptyLiteral(testCase)
             r = testCase.conn.query("sql","","SELECT * FROM (SELECT 1) t WHERE 1=0");
             testCase.verifyEmpty(r);
         end
 
         function testTableLiteral(testCase)
-            r = testCase.conn.query("sql","unittest_namespace","SELECT 1 AS a, 2 AS b UNION ALL SELECT 3,4");
+            r = testCase.conn.query("sql","","SELECT 1 AS a, 2 AS b UNION ALL SELECT 3,4");
             testCase.verifyTrue(istable(r));
             testCase.verifyEqual(r.Properties.VariableNames,{'a','b'});
             testCase.verifyEqual(height(r),2);
@@ -104,8 +92,8 @@ classdef PolyphenyWrapperTestSQL < matlab.unittest.TestCase
         end
 
         function testInsert(testCase)
-            r = testCase.conn.query("sql","unittest_namespace","INSERT INTO unittest_namespace.unittest_table VALUES (1,'Alice')");
-            testCase.verifyEqual(r,1);
+            r = testCase.conn.query("sql","","INSERT INTO unittest_namespace.unittest_table (id, name) VALUES (1, 'Alice')");
+            testCase.verifyEqual(r{1,1},1);
         end
 
         function testInsertAndSelect(testCase)
@@ -117,10 +105,11 @@ classdef PolyphenyWrapperTestSQL < matlab.unittest.TestCase
             testCase.verifyEqual(table2cell(r),{1,'Alice'});
         end
 
-        function testScalarFromTable(testCase)
+        function testScalarFromTable(testCase) % should still return a table format
             testCase.conn.query("sql","unittest_namespace","INSERT INTO unittest_namespace.unittest_table VALUES (2,'Carol')");
             r = testCase.conn.query("sql","unittest_namespace","SELECT id FROM unittest_namespace.unittest_table WHERE name='Carol'");
-            testCase.verifyEqual(r,2);
+            %disp(r{1,1})
+            testCase.verifyEqual(r{1,1},2);
         end
 
         function testInsertAndSelectMultipleRows(testCase)
@@ -161,7 +150,7 @@ classdef PolyphenyWrapperTestSQL < matlab.unittest.TestCase
             disp(counts)
             testCase.verifyTrue(all(counts.RowsAffected == 1));
             r = testCase.conn.query("sql","unittest_namespace","SELECT COUNT(*) FROM unittest_namespace.batch_table");
-            testCase.verifyEqual(r,13);
+            testCase.verifyEqual(r{1,1},13);
         end
 
         function testBatchRollbackOnFailure(testCase)
@@ -195,13 +184,13 @@ classdef PolyphenyWrapperTestSQL < matlab.unittest.TestCase
             testCase.verifyEqual(table2cell(r(1,:)),{1,'Alice'});
             testCase.verifyEqual(table2cell(r(2,:)),{2,'Bob'});
         end
-        
+
         function testConnectionFailure(testCase)
             testCase.verifyError(@() ...
                 polypheny.Polypheny("localhost",9999,"pa","").query("sql","unittest_namespace","SELECT 1"), ...
                 ?MException);
         end
-        
+              
         function testCommitFailureRollback(testCase)
             queries = {
                 "INSERT INTO unittest_namespace.batch_table VALUES (1,'Alice','F',DATE '1990-01-15',1001)"
